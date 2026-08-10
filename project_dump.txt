@@ -1,0 +1,2363 @@
+===== ./agent_server.py =====
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
+
+from security_agent.middleware import security_middleware
+from security_agent.proxy import forward_request
+from dashboard.api import router as dashboard_router
+from dashboard.chat_api import router as chat_router
+
+app = FastAPI()
+
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Include all routers
+app.include_router(dashboard_router)  # This includes all dashboard routes
+
+# Static files
+app.mount("/static", StaticFiles(directory="dashboard/static"), name="static")
+
+# Dashboard page
+@app.get("/dashboard", response_class=HTMLResponse)
+async def get_dashboard():
+    with open("dashboard/templates/index.html") as f:
+        return f.read()
+
+# Root redirect to dashboard
+@app.get("/")
+async def root():
+    return {"message": "AI Security Chat Agent - Go to /dashboard"}
+
+@app.middleware("http")
+async def monitor(request: Request, call_next):
+    # Routes that should NOT go through proxy
+    excluded_paths = (
+        "/dashboard",
+        "/api/",
+        "/ws/",
+        "/static",
+        "/favicon.ico"
+    )
+    
+    # Check if path starts with any excluded path
+    for path in excluded_paths:
+        if request.url.path.startswith(path):
+            return await call_next(request)
+    
+    # Run security detection
+    body = await request.body()
+    
+    # Check for security threats
+    alerts = await security_middleware(request, call_next)
+    
+    # Forward to DVWA
+    return await forward_request(request, body)
+
+# Proxy everything else to DVWA
+@app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
+async def proxy(path: str, request: Request):
+    body = await request.body()
+    return await forward_request(request, body)
+
+===== ./alerts/alert_manager.py =====
+from dashboard.websocket import manager
+from database.db import SessionLocal
+from database.models import Alert
+import asyncio
+
+class AlertManager:
+
+    async def create_alert(self, alert, request, mitigation):
+
+        db = SessionLocal()
+
+        record = Alert(
+            session_id=alert["session_id"],
+            vulnerability=alert["vulnerability"],
+            confidence=alert["confidence"],
+            request_data=str(request),
+            mitigation=mitigation
+        )
+
+        db.add(record)
+        db.commit()
+
+        await manager.broadcast({
+            "vulnerability": alert["vulnerability"],
+            "confidence": alert["confidence"],
+            "mitigation": mitigation
+        })
+
+===== ./alerts/session_manager.py =====
+import uuid
+from datetime import datetime
+import json
+
+class SessionManager:
+    def __init__(self):
+        self.sessions = {}
+
+    def create_session(self, alert, request):
+        session_id = str(uuid.uuid4())
+        
+        # Handle different request formats
+        if isinstance(request, dict):
+            url = request.get("url", "N/A")
+            params = request.get("params", "")
+            ip = request.get("ip", "N/A")
+            method = request.get("method", "GET")
+        else:
+            url = str(request.url) if hasattr(request, 'url') else "N/A"
+            params = dict(request.query_params) if hasattr(request, 'query_params') else ""
+            ip = request.client.host if hasattr(request, 'client') else "N/A"
+            method = request.method if hasattr(request, 'method') else "GET"
+
+        # Convert params to string if it's a dict
+        if isinstance(params, dict):
+            params_str = json.dumps(params)
+        else:
+            params_str = str(params)
+
+        session = {
+            "id": session_id,
+            "time": datetime.now().isoformat(),
+            "vulnerability": alert["vulnerability"],
+            "confidence": float(alert["confidence"]),
+            "url": url,
+            "payload": params_str,
+            "ip": ip,
+            "method": method,
+            "messages": []
+        }
+
+        self.sessions[session_id] = session
+        print(f"Session created: {session_id}")  # Debug print
+        return session
+
+    def get_sessions(self):
+        # Return sessions sorted by time (newest first)
+        sorted_sessions = dict(sorted(
+            self.sessions.items(), 
+            key=lambda x: x[1]["time"], 
+            reverse=True
+        ))
+        print(f"Returning {len(sorted_sessions)} sessions")  # Debug print
+        return sorted_sessions
+
+    def get_session(self, session_id):
+        session = self.sessions.get(session_id)
+        if session:
+            # Ensure payload is always a string
+            if isinstance(session.get("payload"), dict):
+                session["payload"] = json.dumps(session["payload"])
+        return session
+
+    def add_message(self, session_id, role, content):
+        if session_id in self.sessions:
+            self.sessions[session_id]["messages"].append({
+                "role": role,
+                "content": content,
+                "time": datetime.now().isoformat()
+            })
+
+    def delete_session(self, session_id):
+        if session_id in self.sessions:
+            del self.sessions[session_id]
+
+    def clear_old_sessions(self, days=7):
+        """Clear sessions older than specified days"""
+        cutoff = datetime.now().timestamp() - (days * 24 * 60 * 60)
+        self.sessions = {
+            k: v for k, v in self.sessions.items() 
+            if datetime.fromisoformat(v["time"]).timestamp() > cutoff
+        }
+
+session_manager = SessionManager()
+
+===== ./app.py =====
+from collector.request_collector import RequestCollector
+from ml_engine.inference_engine import InferenceEngine
+from alerts.session_manager import SessionManager
+from chat_agent.mitigation_generator import MitigationGenerator
+
+collector = RequestCollector()
+engine = InferenceEngine()
+sessions = SessionManager()
+
+chat = MitigationGenerator("GEMINI_API_KEY")
+
+
+def process_request(log):
+
+    request = collector.parse_request(log)
+
+    alerts = engine.scan(request)
+
+    for alert in alerts:
+
+        session = sessions.create_session(alert)
+
+        mitigation = chat.create_response(alert, request)
+
+        print("ALERT SESSION")
+        print(session)
+        print(mitigation)
+
+===== ./chat_agent/chat_service.py =====
+from google import genai
+from google.genai import types
+from config.config import GEMINI_API_KEY
+from alerts.session_manager import session_manager
+import json
+import traceback
+
+# Configure Gemini with new SDK
+print(f"Configuring Gemini with API key: {GEMINI_API_KEY[:5]}...")  # Debug print
+
+try:
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    print("Gemini client initialized successfully")
+    print("Available models: gemini-2.5-flash, gemini-2.5-pro, etc.")
+except Exception as e:
+    print(f"Error initializing Gemini client: {e}")
+    client = None
+
+def chat(session_id, user_message):
+    """Handle chat messages for a specific session"""
+    
+    print(f"Chat called for session {session_id}: {user_message[:50]}...")  # Debug print
+    
+    session = session_manager.get_session(session_id)
+    
+    if not session:
+        print(f"Session {session_id} not found")
+        return "Session not found. Please select a valid security alert session."
+    
+    # Check if client is available
+    if client is None:
+        return "Chat service is not available. Please check your Gemini API key configuration."
+    
+    # Extract session details with safe defaults
+    vulnerability = session.get("vulnerability", "Unknown")
+    url = session.get("url", "N/A")
+    payload = session.get("payload", "")
+    ip = session.get("ip", "N/A")
+    confidence = session.get("confidence", 0.5)
+    method = session.get("method", "GET")
+    
+    # Build conversation context
+    context = f"""You are a senior cybersecurity expert assistant helping investigate a security incident.
+
+CRITICAL CONTEXT - SECURITY ALERT DETAILS:
+===========================================
+Vulnerability Type: {vulnerability}
+Detection Confidence: {confidence * 100:.1f}%
+Attack Method: {method}
+Target URL: {url}
+Source IP: {ip}
+Attack Payload: {payload[:500] if payload else "No specific payload captured"}
+===========================================
+
+Your role is to:
+1. Explain the attack technique and how it works in simple terms
+2. Assess the potential impact and risk level (Critical/High/Medium/Low)
+3. Provide specific remediation steps with code examples
+4. Suggest code fixes and configuration changes
+5. Recommend preventive measures for the future
+
+Guidelines:
+- Be technical but explain concepts clearly
+- Provide code examples in proper format with language specification
+- Structure your response with clear sections
+- Prioritize immediate actions vs long-term fixes
+
+Current conversation context:
+"""
+    
+    # Add conversation history
+    history = ""
+    if session.get("messages"):
+        for msg in session["messages"][-5:]:  # Last 5 messages for context
+            role_display = "User" if msg['role'] == 'user' else "Assistant"
+            history += f"{role_display}: {msg['content'][:200]}\n"
+    
+    # Construct the full prompt
+    prompt = f"""{context}
+
+Conversation History:
+{history if history else "No previous conversation. This is the first question about this alert."}
+
+User Question: {user_message}
+
+As a security expert, provide a detailed, actionable response:"""
+    
+    try:
+        print("Sending request to Gemini 2.5 Flash API...")  # Debug print
+        
+        # Generate response with gemini-2.5-flash for faster responses
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",  # Using the faster flash model
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                temperature=0.3,
+                top_p=0.8,
+                top_k=40,
+                max_output_tokens=2048,
+            )
+        )
+        
+        print("Received response from Gemini API")  # Debug print
+        ai_reply = response.text
+        
+        # Store in session
+        session_manager.add_message(session_id, "user", user_message)
+        session_manager.add_message(session_id, "assistant", ai_reply)
+        
+        return ai_reply
+        
+    except Exception as e:
+        error_msg = f"Error calling Gemini API: {str(e)}"
+        print(error_msg)
+        print(traceback.format_exc())  # Print full traceback
+        
+        # Return a user-friendly error message (fixed syntax)
+        return (
+            "I apologize, but I encountered an error while processing your request. "
+            "This could be due to: \n\n"
+            "1. Invalid Gemini API key\n"
+            "2. Network connectivity issues\n"
+            "3. API rate limiting\n\n"
+            f"Please check your API key in config/config.py and try again.\n\n"
+            f"Technical error: {str(e)}"
+        )
+
+===== ./chat_agent/gemini_client.py =====
+from google import genai
+from google.genai import types
+import traceback
+
+class GeminiClient:
+    def __init__(self, api_key):
+        try:
+            print(f"Initializing Gemini client with API key: {api_key[:5]}...")
+            self.client = genai.Client(api_key=api_key)
+            print("Gemini client initialized successfully")
+        except Exception as e:
+            print(f"Error initializing Gemini client: {e}")
+            print(traceback.format_exc())
+            self.client = None
+
+    def generate_mitigation(self, vulnerability, request):
+        if not self.client:
+            return "Chat service is not available. Please check your Gemini API key configuration."
+        
+        try:
+            prompt = f"""
+
+You are a cybersecurity expert.
+
+A vulnerability has been detected.
+
+Type: {vulnerability}
+
+Request Data:
+{request}
+
+Provide:
+
+1. Explanation
+2. Mitigation
+3. Remediation
+4. Prevention
+"""
+
+            response = self.client.models.generate_content(
+                model="gemini-2.5-flash",  # Using the faster flash model
+                contents=prompt
+            )
+            return response.text
+            
+        except Exception as e:
+            print(f"Error generating mitigation: {e}")
+            return f"Error generating response: {str(e)}"
+
+===== ./chat_agent/mitigation_generator.py =====
+from chat_agent.gemini_client import GeminiClient
+
+class MitigationGenerator:
+
+    def __init__(self, api_key):
+
+        self.gemini = GeminiClient(api_key)
+
+    def create_response(self, alert, request):
+
+        mitigation = self.gemini.generate_mitigation(
+            alert["vulnerability"],
+            request
+        )
+
+        return mitigation
+
+===== ./collector/log_monitor.py =====
+import time
+from ml_engine.inference_engine import InferenceEngine
+
+engine = InferenceEngine()
+
+
+def monitor_log(file):
+
+    with open(file) as f:
+
+        f.seek(0, 2)
+
+        while True:
+
+            line = f.readline()
+
+            if not line:
+                time.sleep(1)
+                continue
+
+            request = parse_log(line)
+
+            alerts = engine.scan(request)
+
+            if alerts:
+
+                print("ALERT:", alerts)
+
+
+def parse_log(line):
+
+    parts = line.split()
+
+    return {
+        "ip": parts[0],
+        "url": parts[6],
+        "params": ""
+    }
+
+===== ./collector/request_collector.py =====
+class RequestCollector:
+
+    def parse_request(self, log):
+
+        request = {
+            "ip": log["ip"],
+            "url": log["url"],
+            "method": log["method"],
+            "params": log["params"],
+            "headers": log["headers"]
+        }
+
+        return request
+
+===== ./config/config.py =====
+import os
+
+GEMINI_API_KEY = "AIzaSyCYssDdi2oEMu17ft9IktatoldncKL06F8"
+
+===== ./dashboard/api.py =====
+from fastapi import APIRouter, WebSocket, Request, HTTPException
+from fastapi.templating import Jinja2Templates
+from fastapi.responses import HTMLResponse
+from dashboard.websocket import manager
+from database.db import SessionLocal
+from database.models import Alert
+from alerts.session_manager import session_manager
+import json
+
+router = APIRouter()
+
+templates = Jinja2Templates(directory="dashboard/templates")
+
+@router.get("/", response_class=HTMLResponse)
+async def dashboard(request: Request):
+    return templates.TemplateResponse(
+        "index.html",
+        {"request": request}
+    )
+
+@router.websocket("/ws/alerts")
+async def websocket_endpoint(websocket: WebSocket):
+    await manager.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except Exception as e:
+        print(f"WebSocket error: {e}")
+    finally:
+        manager.disconnect(websocket)
+
+@router.websocket("/ws/chat")
+async def chat_websocket_endpoint(websocket: WebSocket):
+    await manager.connect_chat(websocket)
+    try:
+        while True:
+            data = await websocket.receive_text()
+            message = json.loads(data)
+            await manager.broadcast_chat(message)
+    except Exception as e:
+        print(f"Chat WebSocket error: {e}")
+    finally:
+        manager.disconnect(websocket)
+
+@router.get("/api/sessions")
+async def get_sessions():
+    """Get all sessions"""
+    sessions = session_manager.get_sessions()
+    print(f"API /api/sessions called, returning {len(sessions)} sessions")
+    return sessions
+
+@router.get("/api/session/{session_id}")
+async def get_session(session_id: str):
+    """Get specific session"""
+    print(f"API /api/session/{session_id} called")
+    session = session_manager.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return session
+
+@router.get("/alerts")
+async def get_alerts():
+    db = SessionLocal()
+    alerts = db.query(Alert).all()
+    return alerts
+
+===== ./dashboard/api_routes.py =====
+from fastapi import APIRouter
+from alerts.session_manager import session_manager
+from chat_agent.chat_service import chat
+
+router = APIRouter()
+
+
+@router.get("/sessions")
+def sessions():
+    return session_manager.get_sessions()
+
+
+@router.get("/session/{session_id}")
+def session(session_id: str):
+    return session_manager.get_session(session_id)
+
+
+@router.post("/chat")
+def chat_api(data: dict):
+
+    session_id = data["session_id"]
+    message = data["message"]
+
+    response = chat(session_id, message)
+
+    return {"response": response}
+
+===== ./dashboard/chat_api.py =====
+from fastapi import APIRouter, HTTPException
+from alerts.session_manager import session_manager
+from chat_agent.chat_service import chat
+from pydantic import BaseModel
+
+router = APIRouter()
+
+class ChatRequest(BaseModel):
+    session_id: str
+    message: str
+
+@router.get("/sessions")
+def list_sessions():
+    """List all chat sessions"""
+    return session_manager.get_sessions()
+
+@router.post("/chat")
+def chat_with_agent(request: ChatRequest):
+    """Chat with the AI agent about a specific session"""
+    try:
+        response = chat(request.session_id, request.message)
+        return {"response": response}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+===== ./dashboard/static/chat.js =====
+// Chat functionality
+let currentSessionId = null;
+let ws = null;
+let autoRefreshInterval = null;
+let refreshAttempts = 0;
+
+// Initialize WebSocket connection
+function initWebSocket() {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/ws/chat`;
+    
+    console.log('Connecting to WebSocket:', wsUrl);
+    ws = new WebSocket(wsUrl);
+    
+    ws.onopen = function() {
+        console.log('WebSocket connected');
+        refreshAttempts = 0;
+    };
+    
+    ws.onmessage = function(event) {
+        const data = JSON.parse(event.data);
+        if (data.type === 'message') {
+            appendMessage(data.message, 'assistant');
+        }
+    };
+    
+    ws.onerror = function(error) {
+        console.error('WebSocket error:', error);
+    };
+    
+    ws.onclose = function() {
+        console.log('WebSocket connection closed');
+        // Attempt to reconnect after 3 seconds
+        setTimeout(initWebSocket, 3000);
+    };
+}
+
+// Load sessions list
+async function loadSessions() {
+    console.log('Loading sessions...');
+    try {
+        const response = await fetch('/api/sessions');
+        if (!response.ok) {
+            throw new Error(`HTTP error! status: ${response.status}`);
+        }
+        const sessions = await response.json();
+        console.log('Sessions loaded:', Object.keys(sessions).length);
+        displaySessions(sessions);
+        refreshAttempts = 0;
+    } catch (error) {
+        console.error('Error loading sessions:', error);
+        refreshAttempts++;
+        if (refreshAttempts < 5) {
+            setTimeout(loadSessions, 2000);
+        }
+    }
+}
+
+// Display sessions in sidebar
+function displaySessions(sessions) {
+    const sessionsList = document.getElementById('sessions-list');
+    if (!sessionsList) {
+        console.error('Sessions list element not found');
+        return;
+    }
+    
+    sessionsList.innerHTML = '';
+    
+    // Convert sessions object to array and sort by time (newest first)
+    const sessionsArray = Object.values(sessions).sort((a, b) => 
+        new Date(b.time) - new Date(a.time)
+    );
+    
+    console.log('Displaying sessions:', sessionsArray.length);
+    
+    if (sessionsArray.length === 0) {
+        sessionsList.innerHTML = `
+            <div class="empty-state">
+                <p>No security alerts yet</p>
+                <small>Alerts will appear here when detected</small>
+            </div>
+        `;
+        return;
+    }
+    
+    sessionsArray.forEach(session => {
+        const sessionEl = document.createElement('div');
+        sessionEl.className = `session-item ${currentSessionId === session.id ? 'active' : ''}`;
+        sessionEl.onclick = (e) => {
+            e.preventDefault();
+            loadSession(session.id);
+        };
+        
+        const time = new Date(session.time).toLocaleString();
+        const confidence = (session.confidence * 100).toFixed(1);
+        
+        // Handle payload display - ensure it's a string
+        let previewText = '';
+        if (session.payload) {
+            if (typeof session.payload === 'object') {
+                previewText = JSON.stringify(session.payload).substring(0, 50);
+            } else {
+                previewText = String(session.payload).substring(0, 50);
+            }
+        } else {
+            previewText = session.url.substring(0, 50);
+        }
+        
+        sessionEl.innerHTML = `
+            <div class="session-header">
+                <span class="session-vuln">${escapeHtml(session.vulnerability)}</span>
+                <span class="session-time">${time}</span>
+            </div>
+            <div class="session-details">
+                <span class="session-ip">IP: ${escapeHtml(session.ip)}</span>
+                <span class="session-confidence ${getConfidenceClass(session.confidence)}">
+                    ${confidence}% confidence
+                </span>
+            </div>
+            <div class="session-preview">
+                ${escapeHtml(previewText)}${previewText.length >= 50 ? '...' : ''}
+            </div>
+        `;
+        
+        sessionsList.appendChild(sessionEl);
+    });
+}
+
+// Load specific session
+async function loadSession(sessionId) {
+    if (!sessionId) return;
+    
+    console.log('Loading session:', sessionId);
+    currentSessionId = sessionId;
+    
+    try {
+        const response = await fetch(`/api/session/${sessionId}`);
+        if (!response.ok) {
+            throw new Error(`HTTP error! status: ${response.status}`);
+        }
+        const session = await response.json();
+        console.log('Session loaded:', session);
+        
+        // Update UI - remove active class from all sessions
+        document.querySelectorAll('.session-item').forEach(el => {
+            el.classList.remove('active');
+        });
+        
+        // Add active class to current session
+        const activeSession = Array.from(document.querySelectorAll('.session-item')).find(
+            el => el.innerHTML.includes(sessionId)
+        );
+        if (activeSession) {
+            activeSession.classList.add('active');
+        }
+        
+        // Display session info
+        displaySessionInfo(session);
+        
+        // Load chat history
+        displayChatHistory(session.messages || []);
+        
+        // Enable chat input
+        const chatInput = document.getElementById('chat-input');
+        const sendButton = document.getElementById('send-button');
+        if (chatInput) chatInput.disabled = false;
+        if (sendButton) sendButton.disabled = false;
+        
+        // Focus on input
+        if (chatInput) chatInput.focus();
+        
+    } catch (error) {
+        console.error('Error loading session:', error);
+        alert('Failed to load session. Check console for details.');
+    }
+}
+
+// Display session information
+function displaySessionInfo(session) {
+    const infoDiv = document.getElementById('session-info');
+    if (!infoDiv) return;
+    
+    const confidence = (session.confidence * 100).toFixed(1);
+    
+    // Handle payload display
+    let payloadDisplay = 'No payload detected';
+    if (session.payload) {
+        if (typeof session.payload === 'object') {
+            payloadDisplay = JSON.stringify(session.payload, null, 2);
+        } else {
+            payloadDisplay = String(session.payload);
+        }
+    }
+    
+    infoDiv.innerHTML = `
+        <div class="session-detail-card">
+            <h3>Attack Details</h3>
+            <div class="detail-grid">
+                <div class="detail-item">
+                    <span class="detail-label">Vulnerability:</span>
+                    <span class="detail-value vulnerability-badge">${escapeHtml(session.vulnerability)}</span>
+                </div>
+                <div class="detail-item">
+                    <span class="detail-label">Confidence:</span>
+                    <span class="detail-value confidence-${getConfidenceClass(session.confidence)}">
+                        ${confidence}%
+                    </span>
+                </div>
+                <div class="detail-item">
+                    <span class="detail-label">Method:</span>
+                    <span class="detail-value method-badge">${escapeHtml(session.method || 'GET')}</span>
+                </div>
+                <div class="detail-item">
+                    <span class="detail-label">Source IP:</span>
+                    <span class="detail-value">${escapeHtml(session.ip)}</span>
+                </div>
+                <div class="detail-item full-width">
+                    <span class="detail-label">Target URL:</span>
+                    <div class="url-value">${escapeHtml(session.url)}</div>
+                </div>
+                <div class="detail-item full-width">
+                    <span class="detail-label">Payload:</span>
+                    <pre class="payload-value">${escapeHtml(payloadDisplay)}</pre>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+// Display chat history
+function displayChatHistory(messages) {
+    const chatHistory = document.getElementById('chat-history');
+    if (!chatHistory) return;
+    
+    chatHistory.innerHTML = '';
+    
+    if (!messages || messages.length === 0) {
+        // Show welcome message with suggestions
+        const welcomeDiv = document.createElement('div');
+        welcomeDiv.className = 'message welcome-message';
+        welcomeDiv.innerHTML = `
+            <div class="message-avatar">🤖</div>
+            <div class="message-content">
+                <strong>Security Analyst Assistant</strong>
+                <p>I'm here to help you analyze this security alert. You can ask me about:</p>
+                <ul>
+                    <li>How this attack works</li>
+                    <li>Potential impact and risk assessment</li>
+                    <li>Step-by-step mitigation</li>
+                    <li>Code fixes and best practices</li>
+                    <li>Prevention strategies</li>
+                </ul>
+            </div>
+        `;
+        chatHistory.appendChild(welcomeDiv);
+    } else {
+        messages.forEach(msg => {
+            appendMessage(msg.content, msg.role);
+        });
+    }
+    
+    // Scroll to bottom
+    chatHistory.scrollTop = chatHistory.scrollHeight;
+}
+
+// Append message to chat
+function appendMessage(content, role) {
+    const chatHistory = document.getElementById('chat-history');
+    if (!chatHistory) return;
+    
+    const messageDiv = document.createElement('div');
+    messageDiv.className = `message ${role}-message`;
+    
+    // Format the message
+    const formattedContent = formatMessage(content);
+    
+    messageDiv.innerHTML = `
+        <div class="message-avatar">${role === 'user' ? '👤' : '🤖'}</div>
+        <div class="message-content">${formattedContent}</div>
+    `;
+    
+    chatHistory.appendChild(messageDiv);
+    chatHistory.scrollTop = chatHistory.scrollHeight;
+}
+
+// Format message with markdown-like syntax
+function formatMessage(content) {
+    if (!content) return '';
+    
+    // Escape HTML first
+    let formatted = escapeHtml(content);
+    
+    // Format code blocks
+    formatted = formatted.replace(/```(\w+)?\n([\s\S]*?)```/g, function(match, language, code) {
+        const lang = language ? ` class="language-${language}"` : '';
+        return `<pre><code${lang}>${code.trim()}</code></pre>`;
+    });
+    
+    // Format inline code
+    formatted = formatted.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    
+    // Format paragraphs
+    const paragraphs = formatted.split(/\n\n+/);
+    formatted = paragraphs.map(p => {
+        if (p.trim() && !p.startsWith('<')) {
+            return `<p>${p.replace(/\n/g, ' ')}</p>`;
+        }
+        return p;
+    }).join('');
+    
+    return formatted;
+}
+
+// Send message
+async function sendMessage() {
+    const input = document.getElementById('chat-input');
+    const message = input.value.trim();
+    
+    if (!message || !currentSessionId) return;
+    
+    // Clear input
+    input.value = '';
+    adjustTextareaHeight(input);
+    
+    // Show user message
+    appendMessage(message, 'user');
+    
+    // Show typing indicator
+    const typingIndicator = document.getElementById('typing-indicator');
+    if (typingIndicator) typingIndicator.style.display = 'flex';
+    
+    try {
+        const response = await fetch('/api/chat', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                session_id: currentSessionId,
+                message: message
+            })
+        });
+        
+        if (!response.ok) {
+            throw new Error(`HTTP error! status: ${response.status}`);
+        }
+        
+        const data = await response.json();
+        
+        // Hide typing indicator
+        if (typingIndicator) typingIndicator.style.display = 'none';
+        
+        // Show assistant response
+        if (data.response) {
+            appendMessage(data.response, 'assistant');
+        }
+        
+    } catch (error) {
+        console.error('Error sending message:', error);
+        if (typingIndicator) typingIndicator.style.display = 'none';
+        appendMessage('Sorry, I encountered an error. Please try again.', 'assistant');
+    }
+}
+
+// Adjust textarea height
+function adjustTextareaHeight(textarea) {
+    textarea.style.height = 'auto';
+    textarea.style.height = Math.min(textarea.scrollHeight, 150) + 'px';
+}
+
+// Handle Enter key
+function handleKeyPress(event) {
+    if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        sendMessage();
+    }
+}
+
+// Utility function to escape HTML
+function escapeHtml(unsafe) {
+    if (!unsafe) return '';
+    return String(unsafe)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+}
+
+// Get confidence class
+function getConfidenceClass(confidence) {
+    if (confidence >= 0.8) return 'high';
+    if (confidence >= 0.5) return 'medium';
+    return 'low';
+}
+
+// Initialize on page load
+document.addEventListener('DOMContentLoaded', () => {
+    console.log('Chat.js initialized');
+    initWebSocket();
+    loadSessions();
+    
+    // Set up textarea auto-resize
+    const textarea = document.getElementById('chat-input');
+    if (textarea) {
+        textarea.addEventListener('input', () => adjustTextareaHeight(textarea));
+    }
+    
+    // Auto-refresh sessions every 10 seconds
+    if (autoRefreshInterval) clearInterval(autoRefreshInterval);
+    autoRefreshInterval = setInterval(loadSessions, 10000);
+});
+
+// Clean up on page unload
+window.addEventListener('beforeunload', () => {
+    if (autoRefreshInterval) {
+        clearInterval(autoRefreshInterval);
+    }
+    if (ws) {
+        ws.close();
+    }
+});
+
+===== ./dashboard/static/dashboard.js =====
+// Live alerts via WebSocket
+let alertWs = null;
+let reconnectAttempts = 0;
+const MAX_RECONNECT_ATTEMPTS = 5;
+
+function initAlertWebSocket() {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/ws/alerts`;
+    
+    alertWs = new WebSocket(wsUrl);
+    
+    alertWs.onopen = function() {
+        console.log('Alert WebSocket connected');
+        reconnectAttempts = 0;
+    };
+    
+    alertWs.onmessage = function(event) {
+        try {
+            const alert = JSON.parse(event.data);
+            showNotification(alert);
+            refreshSessions();
+        } catch (e) {
+            console.error('Error parsing alert:', e);
+        }
+    };
+    
+    alertWs.onerror = function(error) {
+        console.error('Alert WebSocket error:', error);
+    };
+    
+    alertWs.onclose = function() {
+        console.log('Alert WebSocket connection closed');
+        if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+            reconnectAttempts++;
+            const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), 30000);
+            setTimeout(initAlertWebSocket, delay);
+        }
+    };
+}
+
+// Show notification for new alert
+// Update showNotification function to handle object display
+function showNotification(alert) {
+    const notification = document.createElement('div');
+    notification.className = 'alert-notification';
+    
+    const confidence = (alert.confidence * 100).toFixed(1);
+    
+    // Handle mitigation display
+    let mitigationText = '';
+    if (alert.mitigation) {
+        if (typeof alert.mitigation === 'object') {
+            mitigationText = JSON.stringify(alert.mitigation).substring(0, 100);
+        } else {
+            mitigationText = String(alert.mitigation).substring(0, 100);
+        }
+    } else {
+        mitigationText = 'Click to analyze';
+    }
+    
+    notification.innerHTML = `
+        <div class="notification-header">
+            <span class="notification-title">🚨 New Security Alert</span>
+            <span class="notification-close" onclick="this.parentElement.parentElement.remove()">×</span>
+        </div>
+        <div class="notification-body">
+            <div><strong>Vulnerability:</strong> ${escapeHtml(alert.vulnerability)}</div>
+            <div><strong>Confidence:</strong> <span class="confidence-${getConfidenceClass(alert.confidence)}">${confidence}%</span></div>
+            <div class="notification-mitigation">${escapeHtml(mitigationText)}${mitigationText.length >= 100 ? '...' : ''}</div>
+        </div>
+    `;
+    
+    document.body.appendChild(notification);
+    
+    // Auto-remove after 8 seconds
+    setTimeout(() => {
+        if (notification.parentElement) {
+            notification.style.animation = 'slideOut 0.3s ease';
+            setTimeout(() => notification.remove(), 300);
+        }
+    }, 8000);
+}
+
+// Refresh sessions list
+function refreshSessions() {
+    if (typeof loadSessions === 'function') {
+        loadSessions();
+    }
+}
+
+// Get confidence class
+function getConfidenceClass(confidence) {
+    if (confidence >= 0.8) return 'high';
+    if (confidence >= 0.5) return 'medium';
+    return 'low';
+}
+
+// Escape HTML helper
+function escapeHtml(unsafe) {
+    if (!unsafe) return '';
+    return String(unsafe)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+}
+
+// Initialize on page load
+document.addEventListener('DOMContentLoaded', () => {
+    initAlertWebSocket();
+});
+
+// Add CSS animations
+const style = document.createElement('style');
+style.textContent = `
+    @keyframes slideOut {
+        from {
+            transform: translateX(0);
+            opacity: 1;
+        }
+        to {
+            transform: translateX(100%);
+            opacity: 0;
+        }
+    }
+    
+    .notification-action {
+        background: #58a6ff;
+        color: white;
+        border: none;
+        border-radius: 4px;
+        padding: 8px 16px;
+        margin-top: 10px;
+        cursor: pointer;
+        font-size: 12px;
+        font-weight: 600;
+        width: 100%;
+        transition: background 0.2s;
+    }
+    
+    .notification-action:hover {
+        background: #388bfd;
+    }
+    
+    .notification-confidence.high { color: #f85149; }
+    .notification-confidence.medium { color: #f0883e; }
+    .notification-confidence.low { color: #d29922; }
+    
+    .empty-state {
+        text-align: center;
+        color: #8b949e;
+        padding: 40px 20px;
+    }
+    
+    .empty-state p {
+        margin-bottom: 8px;
+        font-size: 14px;
+    }
+    
+    .empty-state small {
+        font-size: 12px;
+        opacity: 0.7;
+    }
+    
+    .method-badge {
+        background: rgba(88, 166, 255, 0.1);
+        color: #58a6ff;
+        padding: 2px 6px;
+        border-radius: 4px;
+        font-size: 11px;
+        font-weight: 600;
+    }
+    
+    .example-questions {
+        color: #8b949e;
+        font-style: italic;
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px solid #30363d;
+    }
+    @keyframes slideOut {
+    from {
+        transform: translateX(0);
+        opacity: 1;
+    }
+    to {
+        transform: translateX(100%);
+        opacity: 0;
+    }
+}
+
+/* Confidence colors in notifications */
+.confidence-high { color: #f85149; }
+.confidence-medium { color: #f0883e; }
+.confidence-low { color: #d29922; }
+`;
+
+document.head.appendChild(style);
+
+===== ./dashboard/templates/index.html =====
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Security Chat Agent - Dashboard</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+            background: #0a0c10;
+            color: #e1e4e8;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        .dashboard {
+            display: grid;
+            grid-template-columns: 320px 1fr;
+            height: 100vh;
+        }
+
+        /* Sidebar */
+        .sidebar {
+            background: #161b22;
+            border-right: 1px solid #30363d;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .sidebar-header {
+            padding: 20px;
+            border-bottom: 1px solid #30363d;
+        }
+
+        .sidebar-header h2 {
+            font-size: 18px;
+            color: #58a6ff;
+            margin-bottom: 5px;
+        }
+
+        .sidebar-header p {
+            font-size: 12px;
+            color: #8b949e;
+        }
+
+        .sessions-list {
+            flex: 1;
+            overflow-y: auto;
+            padding: 10px;
+        }
+
+        .session-item {
+            background: #0d1117;
+            border: 1px solid #30363d;
+            border-radius: 8px;
+            padding: 15px;
+            margin-bottom: 10px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+
+        .session-item:hover {
+            border-color: #58a6ff;
+            background: #1a1f2a;
+        }
+
+        .session-item.active {
+            border-color: #58a6ff;
+            background: #1a1f2a;
+            box-shadow: 0 0 0 1px #58a6ff;
+        }
+
+        .session-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 8px;
+        }
+
+        .session-vuln {
+            font-weight: 600;
+            color: #58a6ff;
+            font-size: 14px;
+        }
+
+        .session-time {
+            font-size: 11px;
+            color: #8b949e;
+        }
+
+        .session-details {
+            display: flex;
+            justify-content: space-between;
+            font-size: 12px;
+            margin-bottom: 8px;
+        }
+
+        .session-ip {
+            color: #8b949e;
+        }
+
+        .session-confidence {
+            font-weight: 500;
+        }
+
+        .session-confidence.high { color: #f85149; }
+        .session-confidence.medium { color: #f0883e; }
+        .session-confidence.low { color: #d29922; }
+
+        .session-preview {
+            font-size: 12px;
+            color: #8b949e;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        /* Main Content */
+        .main-content {
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        .chat-header {
+            padding: 20px;
+            background: #161b22;
+            border-bottom: 1px solid #30363d;
+        }
+
+        .chat-header h1 {
+            font-size: 20px;
+            color: #e1e4e8;
+            margin-bottom: 5px;
+        }
+
+        .chat-header p {
+            font-size: 14px;
+            color: #8b949e;
+        }
+
+        #session-info {
+            padding: 20px;
+            background: #0d1117;
+            border-bottom: 1px solid #30363d;
+        }
+
+        .session-detail-card {
+            background: #161b22;
+            border-radius: 8px;
+            padding: 15px;
+        }
+
+        .session-detail-card h3 {
+            font-size: 14px;
+            color: #8b949e;
+            margin-bottom: 15px;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .detail-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 15px;
+        }
+
+        .detail-item {
+            font-size: 13px;
+        }
+
+        .detail-item.full-width {
+            grid-column: span 2;
+        }
+
+        .detail-label {
+            color: #8b949e;
+            display: block;
+            margin-bottom: 4px;
+        }
+
+        .detail-value {
+            color: #e1e4e8;
+            font-weight: 500;
+            word-break: break-word;
+        }
+
+        .vulnerability-badge {
+            background: rgba(88, 166, 255, 0.1);
+            color: #58a6ff;
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        .url-value {
+            font-family: monospace;
+            font-size: 12px;
+            background: #0d1117;
+            padding: 4px 8px;
+            border-radius: 4px;
+            border: 1px solid #30363d;
+        }
+
+        .payload-value {
+            font-family: monospace;
+            font-size: 12px;
+            background: #0d1117;
+            padding: 8px;
+            border-radius: 4px;
+            border: 1px solid #30363d;
+            white-space: pre-wrap;
+            max-height: 100px;
+            overflow-y: auto;
+        }
+
+        .chat-container {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            background: #0d1117;
+        }
+
+        .chat-history {
+            flex: 1;
+            overflow-y: auto;
+            padding: 20px;
+        }
+
+        .message {
+            display: flex;
+            gap: 15px;
+            margin-bottom: 20px;
+        }
+
+        .message-avatar {
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            background: #161b22;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 18px;
+            border: 1px solid #30363d;
+        }
+
+        .message-content {
+            flex: 1;
+            background: #161b22;
+            padding: 15px;
+            border-radius: 8px;
+            border: 1px solid #30363d;
+            font-size: 14px;
+            line-height: 1.6;
+        }
+
+        .user-message .message-content {
+            background: #1f2a3f;
+            border-color: #58a6ff;
+        }
+
+        .assistant-message .message-content {
+            background: #161b22;
+        }
+
+        .message-content p {
+            margin-bottom: 10px;
+        }
+
+        .message-content p:last-child {
+            margin-bottom: 0;
+        }
+
+        .message-content ul, .message-content ol {
+            margin: 10px 0;
+            padding-left: 20px;
+        }
+
+        .message-content li {
+            margin-bottom: 5px;
+        }
+
+        .message-content code {
+            background: #0d1117;
+            padding: 2px 5px;
+            border-radius: 3px;
+            font-family: monospace;
+            font-size: 12px;
+            color: #ff7b72;
+        }
+
+        .message-content pre {
+            background: #0d1117;
+            padding: 10px;
+            border-radius: 5px;
+            overflow-x: auto;
+            margin: 10px 0;
+        }
+
+        .message-content pre code {
+            background: none;
+            padding: 0;
+            color: inherit;
+        }
+
+        .welcome-message .message-content {
+            background: #1a2a3a;
+        }
+
+        .chat-input-area {
+            padding: 20px;
+            background: #161b22;
+            border-top: 1px solid #30363d;
+        }
+
+        .chat-input-container {
+            display: flex;
+            gap: 10px;
+            align-items: flex-end;
+        }
+
+        #chat-input {
+            flex: 1;
+            background: #0d1117;
+            border: 1px solid #30363d;
+            border-radius: 8px;
+            padding: 12px;
+            color: #e1e4e8;
+            font-size: 14px;
+            resize: none;
+            min-height: 60px;
+            max-height: 150px;
+            outline: none;
+        }
+
+        #chat-input:focus {
+            border-color: #58a6ff;
+        }
+
+        #chat-input:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        #send-button {
+            background: #58a6ff;
+            color: white;
+            border: none;
+            border-radius: 8px;
+            padding: 12px 24px;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background 0.2s;
+            height: 45px;
+        }
+
+        #send-button:hover:not(:disabled) {
+            background: #388bfd;
+        }
+
+        #send-button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .typing-indicator {
+            display: none;
+            align-items: center;
+            gap: 5px;
+            padding: 10px 20px;
+            background: #161b22;
+            border-radius: 8px;
+            margin: 10px 20px;
+            width: fit-content;
+        }
+
+        .typing-dot {
+            width: 8px;
+            height: 8px;
+            background: #58a6ff;
+            border-radius: 50%;
+            animation: typing 1s infinite ease-in-out;
+        }
+
+        .typing-dot:nth-child(1) { animation-delay: 0.1s; }
+        .typing-dot:nth-child(2) { animation-delay: 0.2s; }
+        .typing-dot:nth-child(3) { animation-delay: 0.3s; }
+
+        @keyframes typing {
+            0%, 60%, 100% { transform: translateY(0); opacity: 0.6; }
+            30% { transform: translateY(-10px); opacity: 1; }
+        }
+
+        /* Alert Notifications */
+        .alert-notification {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            width: 350px;
+            background: #161b22;
+            border: 1px solid #f85149;
+            border-radius: 8px;
+            padding: 15px;
+            box-shadow: 0 5px 20px rgba(0, 0, 0, 0.5);
+            z-index: 1000;
+            animation: slideIn 0.3s ease;
+        }
+
+        @keyframes slideIn {
+            from {
+                transform: translateX(100%);
+                opacity: 0;
+            }
+            to {
+                transform: translateX(0);
+                opacity: 1;
+            }
+        }
+
+        .notification-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 10px;
+        }
+
+        .notification-title {
+            color: #f85149;
+            font-weight: 600;
+            font-size: 14px;
+        }
+
+        .notification-close {
+            cursor: pointer;
+            font-size: 20px;
+            color: #8b949e;
+        }
+
+        .notification-body {
+            font-size: 13px;
+        }
+
+        .notification-mitigation {
+            margin-top: 10px;
+            padding-top: 10px;
+            border-top: 1px solid #30363d;
+            color: #8b949e;
+        }
+
+        /* Scrollbar */
+        ::-webkit-scrollbar {
+            width: 8px;
+            height: 8px;
+        }
+
+        ::-webkit-scrollbar-track {
+            background: #161b22;
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: #30363d;
+            border-radius: 4px;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: #3d444d;
+        }
+        
+        /* Additional styles for chat enhancements */
+.empty-state {
+    text-align: center;
+    color: #8b949e;
+    padding: 40px 20px;
+}
+
+.empty-state p {
+    margin-bottom: 8px;
+    font-size: 14px;
+}
+
+.empty-state small {
+    font-size: 12px;
+    opacity: 0.7;
+}
+
+.method-badge {
+    background: rgba(88, 166, 255, 0.1);
+    color: #58a6ff;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    display: inline-block;
+}
+
+.welcome-message .message-content {
+    background: #1a2a3a;
+}
+
+.welcome-message ul {
+    margin: 10px 0 10px 20px;
+    color: #e1e4e8;
+}
+
+.welcome-message li {
+    margin-bottom: 4px;
+}
+
+.example-questions {
+    color: #8b949e;
+    font-style: italic;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid #30363d;
+    font-size: 12px;
+}
+
+/* Code block styling */
+.message-content pre {
+    background: #0d1117;
+    padding: 12px;
+    border-radius: 6px;
+    overflow-x: auto;
+    margin: 10px 0;
+    border: 1px solid #30363d;
+}
+
+.message-content code {
+    background: #0d1117;
+    padding: 2px 5px;
+    border-radius: 3px;
+    font-family: 'SF Mono', Monaco, 'Cascadia Code', 'Consolas', monospace;
+    font-size: 12px;
+    color: #ff7b72;
+}
+
+.message-content pre code {
+    background: none;
+    padding: 0;
+    color: #e1e4e8;
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+/* Headings in messages */
+.message-content h1 {
+    font-size: 20px;
+    margin: 16px 0 8px;
+    color: #58a6ff;
+}
+
+.message-content h2 {
+    font-size: 18px;
+    margin: 14px 0 6px;
+    color: #e1e4e8;
+    border-bottom: 1px solid #30363d;
+    padding-bottom: 4px;
+}
+
+.message-content h3 {
+    font-size: 16px;
+    margin: 12px 0 4px;
+    color: #e1e4e8;
+}
+
+/* Lists in messages */
+.message-content ul, .message-content ol {
+    margin: 8px 0 8px 20px;
+    padding-left: 10px;
+}
+
+.message-content li {
+    margin-bottom: 4px;
+    line-height: 1.5;
+}
+
+/* Tables in messages */
+.message-content table {
+    border-collapse: collapse;
+    width: 100%;
+    margin: 10px 0;
+}
+
+.message-content th {
+    background: #1f2a3f;
+    padding: 8px;
+    text-align: left;
+    border: 1px solid #30363d;
+}
+
+.message-content td {
+    padding: 6px 8px;
+    border: 1px solid #30363d;
+}
+
+/* Blockquotes */
+.message-content blockquote {
+    border-left: 3px solid #58a6ff;
+    margin: 10px 0;
+    padding: 5px 15px;
+    background: #1a1f2a;
+    color: #8b949e;
+}
+
+/* Links in messages */
+.message-content a {
+    color: #58a6ff;
+    text-decoration: none;
+}
+
+.message-content a:hover {
+    text-decoration: underline;
+}
+
+/* Chat input area enhancements */
+#chat-input {
+    font-family: inherit;
+    line-height: 1.5;
+}
+
+#chat-input:focus {
+    box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.3);
+}
+
+/* Typing indicator animation */
+@keyframes typing {
+    0%, 60%, 100% { 
+        transform: translateY(0); 
+        opacity: 0.6; 
+    }
+    30% { 
+        transform: translateY(-8px); 
+        opacity: 1; 
+    }
+}
+
+.typing-indicator {
+    display: none;
+    align-items: center;
+    gap: 5px;
+    padding: 12px 20px;
+    background: #161b22;
+    border-radius: 8px;
+    margin: 10px 20px;
+    width: fit-content;
+}
+
+.typing-dot {
+    width: 8px;
+    height: 8px;
+    background: #58a6ff;
+    border-radius: 50%;
+    animation: typing 1.4s infinite ease-in-out;
+}
+
+.typing-dot:nth-child(1) { animation-delay: 0s; }
+.typing-dot:nth-child(2) { animation-delay: 0.2s; }
+.typing-dot:nth-child(3) { animation-delay: 0.4s; }
+
+/* Notification animations */
+@keyframes slideOut {
+    from {
+        transform: translateX(0);
+        opacity: 1;
+    }
+    to {
+        transform: translateX(100%);
+        opacity: 0;
+    }
+}
+
+/* Session confidence colors */
+.confidence-high {
+    color: #f85149;
+    font-weight: 600;
+}
+
+.confidence-medium {
+    color: #f0883e;
+    font-weight: 600;
+}
+
+.confidence-low {
+    color: #d29922;
+    font-weight: 600;
+}
+
+/* Session item hover effect */
+.session-item {
+    transition: all 0.2s ease;
+}
+
+.session-item:hover {
+    transform: translateX(4px);
+    border-color: #58a6ff;
+}
+
+/* Scrollbar styling */
+::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+}
+
+::-webkit-scrollbar-track {
+    background: #161b22;
+}
+
+::-webkit-scrollbar-thumb {
+    background: #30363d;
+    border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: #3d444d;
+}
+
+/* Better payload display */
+.payload-value {
+    font-family: 'SF Mono', Monaco, 'Cascadia Code', 'Consolas', monospace;
+    font-size: 12px;
+    background: #0d1117;
+    padding: 12px;
+    border-radius: 6px;
+    border: 1px solid #30363d;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    max-height: 200px;
+    overflow-y: auto;
+    color: #e1e4e8;
+    line-height: 1.5;
+}
+
+/* Session preview styling */
+.session-preview {
+    font-size: 12px;
+    color: #8b949e;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    background: #0d1117;
+    padding: 6px 8px;
+    border-radius: 4px;
+    margin-top: 6px;
+    font-family: monospace;
+}
+
+/* JSON syntax highlighting simulation */
+.payload-value .json-key { color: #ff7b72; }
+.payload-value .json-string { color: #7ee787; }
+.payload-value .json-number { color: #79c0ff; }
+.payload-value .json-boolean { color: #ff7b72; }
+.payload-value .json-null { color: #ff7b72; }
+
+    </style>
+</head>
+<body>
+    <div class="dashboard">
+        <!-- Sidebar -->
+        <div class="sidebar">
+            <div class="sidebar-header">
+                <h2>🔐 Security Chat Agent</h2>
+                <p>AI-powered security analysis</p>
+            </div>
+            <div class="sessions-list" id="sessions-list">
+                <!-- Sessions will be loaded here -->
+            </div>
+        </div>
+
+        <!-- Main Content -->
+        <div class="main-content">
+            <div class="chat-header">
+                <h1>Security Analysis Assistant</h1>
+                <p>Select a session to start analyzing security alerts</p>
+            </div>
+
+            <div id="session-info">
+                <!-- Session info will be displayed here -->
+            </div>
+
+            <div class="chat-container">
+                <div class="chat-history" id="chat-history">
+                    <!-- Chat messages will appear here -->
+                </div>
+
+                <div class="typing-indicator" id="typing-indicator">
+                    <div class="typing-dot"></div>
+                    <div class="typing-dot"></div>
+                    <div class="typing-dot"></div>
+                </div>
+
+                <div class="chat-input-area">
+                    <div class="chat-input-container">
+                        <textarea 
+                            id="chat-input" 
+                            placeholder="Ask about this security alert... (e.g., How does this attack work? How to fix it?)"
+                            disabled
+                            onkeypress="handleKeyPress(event)"
+                        ></textarea>
+                        <button id="send-button" onclick="sendMessage()" disabled>Send</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/dashboard.js"></script>
+    <script src="/static/chat.js"></script>
+</body>
+</html>
+
+===== ./dashboard/websocket.py =====
+from fastapi import WebSocket
+from typing import List
+
+class ConnectionManager:
+    def __init__(self):
+        self.active_connections: List[WebSocket] = []
+        self.chat_connections: List[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    async def connect_chat(self, websocket: WebSocket):
+        await websocket.accept()
+        self.chat_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket):
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+        if websocket in self.chat_connections:
+            self.chat_connections.remove(websocket)
+
+    async def broadcast(self, message: dict):
+        for connection in self.active_connections:
+            try:
+                await connection.send_json(message)
+            except:
+                pass
+
+    async def broadcast_chat(self, message: dict):
+        for connection in self.chat_connections:
+            try:
+                await connection.send_json(message)
+            except:
+                pass
+
+manager = ConnectionManager()
+
+===== ./database/db.py =====
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from database.models import Base
+
+DATABASE_URL = "sqlite:///alerts.db"
+
+engine = create_engine(DATABASE_URL)
+
+SessionLocal = sessionmaker(bind=engine)
+
+Base.metadata.create_all(engine)
+
+===== ./database/models.py =====
+from sqlalchemy import Column, Integer, String, Float, Text
+from sqlalchemy.ext.declarative import declarative_base
+
+Base = declarative_base()
+
+class Alert(Base):
+
+    __tablename__ = "alerts"
+
+    id = Column(Integer, primary_key=True)
+    session_id = Column(String)
+    vulnerability = Column(String)
+    confidence = Column(Float)
+    request_data = Column(Text)
+    mitigation = Column(Text)
+
+===== ./ml_engine/inference_engine.py =====
+from ml_engine.plugin_loader import PluginLoader
+
+class InferenceEngine:
+
+    def __init__(self):
+        loader = PluginLoader()
+        self.detectors = loader.load_plugins()
+
+    def scan(self, request):
+
+        alerts = []
+
+        for detector in self.detectors:
+
+            result = detector.detect(request)
+
+            if result:
+                alerts.append(result)
+
+        return alerts
+
+===== ./ml_engine/plugin_loader.py =====
+import os
+import importlib
+
+
+class PluginLoader:
+
+    def __init__(self):
+
+        self.plugins = []
+
+    def load_plugins(self):
+
+        for plugin in os.listdir("plugins"):
+
+            try:
+
+                module = f"plugins.{plugin}.detector"
+
+                mod = importlib.import_module(module)
+
+                for item in dir(mod):
+
+                    obj = getattr(mod, item)
+
+                    if isinstance(obj, type):
+
+                        self.plugins.append(obj())
+
+            except:
+                pass
+
+        return self.plugins
+
+===== ./plugins/path_traversal/detector.py =====
+
+===== ./plugins/sql_injection/detector.py =====
+import joblib
+from utils.feature_extractor import extract_features
+
+class SQLInjectionDetector:
+
+    def __init__(self):
+        self.model = joblib.load("plugins/sql_injection/model.pkl")
+
+    def detect(self, request):
+
+        features = extract_features(request)
+
+        prediction = self.model.predict([features])[0]
+        probability = float(self.model.predict_proba([features])[0][1])
+
+        if prediction == 1:
+            return {
+                "vulnerability": "SQL Injection",
+                "confidence": probability
+            }
+
+        return None
+
+===== ./plugins/sql_injection/train_model.py =====
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+import joblib
+from utils.feature_extractor import extract_features
+import os
+
+BASE_DIR = os.path.dirname(__file__)
+dataset_path = os.path.join(BASE_DIR, "dataset.csv")
+
+data = pd.read_csv(dataset_path)
+
+X = []
+y = []
+
+for payload, label in zip(data["payload"], data["label"]):
+
+    request = {"url": payload, "params": ""}
+
+    features = extract_features(request)
+
+    X.append(features)
+    y.append(label)
+
+model = RandomForestClassifier(n_estimators=100)
+
+model.fit(X, y)
+
+model_path = os.path.join(BASE_DIR, "model.pkl")
+joblib.dump(model, model_path)
+
+print("SQL Injection model trained")
+
+===== ./plugins/xss/detector.py =====
+
+===== ./security_agent/middleware.py =====
+from ml_engine.inference_engine import InferenceEngine
+from alerts.session_manager import session_manager
+import json
+
+engine = InferenceEngine()
+
+async def security_middleware(request, call_next):
+    # Collect request data
+    request_data = {
+        "ip": request.client.host,
+        "url": str(request.url),
+        "method": request.method,
+        "params": dict(request.query_params),
+        "headers": dict(request.headers)
+    }
+    
+    # Also get body for POST requests
+    if request.method == "POST":
+        try:
+            body = await request.body()
+            if body:
+                request_data["body"] = body.decode('utf-8', errors='ignore')
+        except:
+            pass
+    
+    alerts = engine.scan(request_data)
+    
+    for alert in alerts:
+        session = session_manager.create_session(alert, request_data)
+        print("\n⚠ SECURITY ALERT")
+        print(session)
+    
+    return alerts
+
+===== ./security_agent/proxy.py =====
+import httpx
+from fastapi import Request
+from fastapi.responses import Response
+
+DVWA_URL = "http://127.0.0.1:42001"
+
+HOP_HEADERS = {
+    "content-encoding",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "upgrade",
+}
+
+
+async def forward_request(request: Request, body: bytes):
+
+    url = f"{DVWA_URL}{request.url.path}"
+
+    if request.url.query:
+        url += f"?{request.url.query}"
+
+    headers = dict(request.headers)
+    headers.pop("host", None)
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+
+        resp = await client.request(
+            request.method,
+            url,
+            headers=headers,
+            content=body
+        )
+
+    response_headers = {
+        k: v for k, v in resp.headers.items()
+        if k.lower() not in HOP_HEADERS
+    }
+
+    return Response(
+        content=resp.content,
+        status_code=resp.status_code,
+        headers=response_headers
+    )
+
+===== ./utils/feature_extractor.py =====
+import re
+
+SQL_KEYWORDS = [
+    "select", "union", "drop", "insert", "update",
+    "delete", "--", " or ", "' or '1'='1"
+]
+
+XSS_PATTERNS = [
+    "<script>",
+    "</script>",
+    "onerror=",
+    "onload=",
+    "javascript:"
+]
+
+
+def extract_features(request):
+
+    url = request.get("url", "")
+    params = str(request.get("params", ""))
+
+    payload = url + params
+
+    features = {}
+
+    # length feature
+    features["length"] = len(payload)
+
+    # special characters
+    features["num_quotes"] = payload.count("'")
+    features["num_double_quotes"] = payload.count('"')
+
+    # sql keywords
+    features["sql_keywords"] = sum(
+        1 for keyword in SQL_KEYWORDS if keyword in payload.lower()
+    )
+
+    # xss patterns
+    features["xss_patterns"] = sum(
+        1 for pattern in XSS_PATTERNS if pattern in payload.lower()
+    )
+
+    # special characters
+    features["num_special_chars"] = len(
+        re.findall(r"[<>\"'%;()&+]", payload)
+    )
+
+    return list(features.values())
+
+===== ./utils/__init__.py =====
+
+===== ./utils/logger.py =====
+
